@@ -37,6 +37,58 @@ const POLL_WALL_TIME_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const MON_CHAN_CAPACITY: usize = 16;
 const ACTOR_CHAN_CAPACITY: usize = 16;
 
+/// How long network messages must stop before the interfaces are read again.
+const DEBOUNCE: Duration = Duration::from_millis(250);
+/// How long after the first message of a burst the interfaces are read anyway.
+const FIRST_LOOK: Duration = Duration::from_millis(100);
+
+/// When to read the interfaces after network messages.
+///
+/// Every message moves the [`DEBOUNCE`] read later, so it comes once a burst
+/// stops. A handover is such a burst, and connections keep sending into the
+/// dead interface until the read: in a Linux lab replug the old addresses went
+/// at 3 ms, the new address and default route came at 62-72 ms, and the read
+/// came at 325 ms. So the first message of a burst also schedules a read
+/// [`FIRST_LOOK`] later, which later messages do not move. A read publishes
+/// only a changed state, so the trailing read after a first look that saw the
+/// burst whole changes nothing.
+#[derive(Debug, Default)]
+struct Looks {
+    /// The read [`FIRST_LOOK`] after the burst's first message, until taken.
+    first: Option<Instant>,
+    /// The read once messages stop; `None` between bursts.
+    trailing: Option<Instant>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Look {
+    First,
+    Trailing,
+}
+
+impl Looks {
+    fn on_message(&mut self, now: Instant) {
+        if self.trailing.is_none() {
+            self.first = Some(now + FIRST_LOOK);
+        }
+        self.trailing = Some(now + DEBOUNCE);
+    }
+
+    /// When the next read is due. The first look always comes before the
+    /// trailing read, since [`FIRST_LOOK`] is shorter than [`DEBOUNCE`].
+    fn next(&self) -> Option<Instant> {
+        self.first.or(self.trailing)
+    }
+
+    /// Takes the read that [`Self::next`] named.
+    fn take(&mut self) -> Option<Look> {
+        if self.first.take().is_some() {
+            return Some(Look::First);
+        }
+        self.trailing.take().map(|_| Look::Trailing)
+    }
+}
+
 pub(super) struct Actor {
     /// Latest known interface state.
     interface_state: Watchable<State>,
@@ -82,34 +134,41 @@ impl Actor {
     }
 
     pub(super) async fn run(mut self) {
-        const DEBOUNCE: Duration = Duration::from_millis(250);
-
-        let mut pending_change = false;
+        let mut looks = Looks::default();
         let mut pending_time_jump = false;
-        let debounce = time::sleep(DEBOUNCE);
-        tokio::pin!(debounce);
+        let timer = time::sleep(DEBOUNCE);
+        tokio::pin!(timer);
         let mut wall_time_interval = time::interval(POLL_WALL_TIME_INTERVAL);
 
         loop {
             tokio::select! {
-                _ = &mut debounce, if pending_change || pending_time_jump => {
-                    self.handle_potential_change(pending_time_jump).await;
-                    pending_change = false;
-                    pending_time_jump = false;
+                _ = &mut timer, if looks.next().is_some() => {
+                    match looks.take() {
+                        Some(Look::First) => self.handle_potential_change(false).await,
+                        Some(Look::Trailing) => {
+                            self.handle_potential_change(pending_time_jump).await;
+                            pending_time_jump = false;
+                        }
+                        None => {}
+                    }
+                    if let Some(at) = looks.next() {
+                        timer.as_mut().reset(at);
+                    }
                 }
                 _ = wall_time_interval.tick() => {
                     trace!("tick: wall_time_interval");
                     if self.check_wall_time_advance() {
                         pending_time_jump = true;
-                        debounce.as_mut().reset(Instant::now() + DEBOUNCE);
+                        looks.on_message(Instant::now());
+                        timer.as_mut().reset(looks.next().expect("a look is due"));
                     }
                 }
                 event = self.mon_receiver.recv() => {
                     match event {
                         Some(NetworkMessage::Change) => {
                             trace!("network activity detected");
-                            pending_change = true;
-                            debounce.as_mut().reset(Instant::now() + DEBOUNCE);
+                            looks.on_message(Instant::now());
+                            timer.as_mut().reset(looks.next().expect("a look is due"));
                         }
                         None => {
                             debug!("shutting down, network monitor receiver gone");
@@ -121,8 +180,8 @@ impl Actor {
                     match msg {
                         Some(ActorMessage::NetworkChange) => {
                             trace!("external network activity detected");
-                            pending_change = true;
-                            debounce.as_mut().reset(Instant::now() + DEBOUNCE);
+                            looks.on_message(Instant::now());
+                            timer.as_mut().reset(looks.next().expect("a look is due"));
                         }
                         None => {
                             debug!("shutting down, actor receiver gone");
@@ -163,5 +222,52 @@ impl Actor {
 
         self.wall_time = now;
         jumped
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    #[test]
+    fn a_handover_burst_is_read_at_the_first_look() {
+        // The lab replug: old addresses at 3 ms, the new ones by 72 ms.
+        let t0 = Instant::now();
+        let mut looks = Looks::default();
+        for at in [3, 4, 62, 72] {
+            looks.on_message(t0 + ms(at));
+        }
+        assert_eq!(looks.next(), Some(t0 + ms(103)));
+        assert_eq!(looks.take(), Some(Look::First));
+        assert_eq!(looks.next(), Some(t0 + ms(72) + DEBOUNCE));
+        assert_eq!(looks.take(), Some(Look::Trailing));
+        assert_eq!(looks.next(), None);
+        assert_eq!(looks.take(), None);
+    }
+
+    #[test]
+    fn messages_after_the_first_look_only_move_the_trailing_read() {
+        let t0 = Instant::now();
+        let mut looks = Looks::default();
+        looks.on_message(t0);
+        assert_eq!(looks.take(), Some(Look::First));
+        looks.on_message(t0 + ms(150));
+        assert_eq!(looks.next(), Some(t0 + ms(150) + DEBOUNCE));
+        assert_eq!(looks.take(), Some(Look::Trailing));
+    }
+
+    #[test]
+    fn the_next_burst_gets_its_own_first_look() {
+        let t0 = Instant::now();
+        let mut looks = Looks::default();
+        looks.on_message(t0);
+        looks.take();
+        looks.take();
+        looks.on_message(t0 + ms(1000));
+        assert_eq!(looks.next(), Some(t0 + ms(1000) + FIRST_LOOK));
     }
 }
